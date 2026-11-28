@@ -184,7 +184,14 @@ class GroupRelationTests(unittest.IsolatedAsyncioTestCase):
         guard.get_kv_data, guard.put_kv_data = get, put
         profile = self.make_plugin()
         guard._get_profile_plugin_instance = lambda: profile
-        guard._read_ban_entries = lambda: [("55555", "blacklist rule")]
+        guard._get_ban_config = lambda: ({"ban_list": [
+            {"user_id": "55555", "duration": -1, "reason": "blacklist rule"},
+        ]}, "")
+        banned_req = fixtures.ProfileRequest(system_prompt="base")
+        await guard.on_llm_request(Event({}, sender="55555"), banned_req)
+        self.assertIn("对方在黑名单中", banned_req.system_prompt)
+        self.assertNotIn("55555", banned_req.system_prompt)
+        self.assertNotIn("blacklist rule", banned_req.system_prompt)
         original = profile.put_kv_data
         async def fail(key, value): raise OSError("temporary")
         profile.put_kv_data = fail
@@ -197,7 +204,7 @@ class GroupRelationTests(unittest.IsolatedAsyncioTestCase):
                 await hook(Event({}), pending_req)
             self.assertIn("<guard_group_relations>", pending_req.system_prompt)
             self.assertIn("群 22222", pending_req.system_prompt)
-            self.assertIn("blacklist rule", pending_req.system_prompt)
+            self.assertNotIn("对方在黑名单中", pending_req.system_prompt)
             self.assertNotIn(RELATION_MARKER, pending_req.system_prompt)
         profile.put_kv_data = original
         await guard._deliver_group_relations()
@@ -210,7 +217,7 @@ class GroupRelationTests(unittest.IsolatedAsyncioTestCase):
         guard_prompt = req.system_prompt
         await profile.on_llm_request(event, req)
         self.assertEqual(req.system_prompt, guard_prompt)
-        self.assertIn("blacklist rule", req.system_prompt)
+        self.assertNotIn("对方在黑名单中", req.system_prompt)
         self.assertEqual(req.extra_user_content_parts[0].text.count(RELATION_MARKER), 1)
         self.assertTrue(req.extra_user_content_parts[0]._no_save)
         old_record = next(iter(guard._kv["bot_group_relations_v1"]["records"].values()))
@@ -228,6 +235,6 @@ class GroupRelationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(req.system_prompt, "base")
         await guard.on_llm_request(event, req)
         self.assertIn("guard_group_relations", req.system_prompt)
-        self.assertIn("blacklist rule", req.system_prompt)
+        self.assertNotIn("对方在黑名单中", req.system_prompt)
         self.assertEqual(req.extra_user_content_parts[0].text.count(RELATION_MARKER), 1)
         self.assertIn("近期确认已离群", req.extra_user_content_parts[0].text)
