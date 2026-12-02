@@ -4233,13 +4233,17 @@ class UserProfilePlugin(ExternalObservationMixin, GroupRelationProfileMixin, Sta
             evidence = root.get("risk_evidence") if isinstance(root.get("risk_evidence"), dict) else {}
             slots = root.get("slots") if isinstance(root.get("slots"), dict) else {}
             expected = list(scene_policy(self))
-            names = ("group", "private") if selected == "fused" and expected[1:] == [True, True] else (selected,)
+            names = (
+                ("group", "private")
+                if selected == "fused" and expected[1:3] == [True, True]
+                else (selected,)
+            )
             events = []
             fallback_tags = []
             canonical_scenes = []
             fallback_scenes = []
             for name in names:
-                if name == "private" and not expected[1]:
+                if name == "private" and not (expected[1] and expected[4]):
                     continue
                 entry = evidence.get(name) or {}
                 if isinstance(entry, dict) and entry.get("policy") == expected:

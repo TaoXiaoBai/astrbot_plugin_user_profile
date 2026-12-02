@@ -150,11 +150,14 @@ async def assess(plugin, qq, event, force=False, *, admin_review=False):
                 return (
                     review_policy(plugin, qq, group, event) != policy
                     or plugin._age_versions.get(version_key) != version
+                    or plugin._is_long_banned(qq, int(time.time()))
                 )
 
             async def bounded():
                 nonlocal diag, stage, fingerprint
                 async with plugin._age_semaphore:
+                    if stale():
+                        return early("当前材料或画像已变化", "assessment_superseded")
                     stage = "history"
                     materials = await collect_materials(plugin, qq, event, collection, admin_review=admin_review)
                     diag = collection["diagnostics"]

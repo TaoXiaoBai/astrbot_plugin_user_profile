@@ -145,6 +145,10 @@ class ExternalObservationMixin:
                         or not self.config.get("llm_tags", True) or generation != self._user_generation(qq)):
                     continue
                 async with self._store_lock:
+                    if generation != self._user_generation(qq) or self._is_long_banned(
+                        qq, int(time.time())
+                    ):
+                        continue
                     stat = copy.deepcopy(self._stats.get(qq) or {})
                     quotes = copy.deepcopy(self._quotes.get(qq) or [])
                 quotes = [

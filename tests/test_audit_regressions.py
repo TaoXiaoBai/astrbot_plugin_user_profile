@@ -427,3 +427,307 @@ class AuditRegressionTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(len(matched), 1)
         self.assertNotIn("ban_id", matched[0])
+
+    async def test_removed_group_does_not_supply_enforcement_before_or_after_refresh(
+        self,
+    ):
+        await self._assert_enforcement_scope_change(private=False)
+
+    async def test_disabled_private_does_not_supply_enforcement_before_or_after_refresh(
+        self,
+    ):
+        await self._assert_enforcement_scope_change(private=True)
+
+    async def _assert_enforcement_scope_change(self, *, private):
+        import re
+
+        plugin = self.plugin(
+            history_scan_enabled=False,
+            llm_provider_id="offline",
+            cross_scene_link_enabled=private,
+            collect_groups="22222,33333",
+            yellow_badge_auto_ban_enabled=True,
+            yellow_badge_auto_ban_min_events=2,
+        )
+        await plugin._ensure_loaded()
+        tools = types.SimpleNamespace(
+            config={"ban_list": []}, set_temporary_safety_ban=AsyncMock()
+        )
+        plugin.context.get_registered_star = lambda _: types.SimpleNamespace(
+            star_cls=tools
+        )
+        now = int(time.time())
+        excluded = "私聊" if private else "群 33333"
+        plugin._quotes["11111"] = [
+            {"t": now - 180000, "src": excluded, "text": "将排除的材料甲"},
+            {"t": now - 90000, "src": excluded, "text": "将排除的材料乙"},
+            {"t": now - 1000, "src": "群 22222", "text": "保留的材料"},
+        ]
+
+        async def offline_model(**kwargs):
+            refs = re.findall(r"\[ref=(r_[a-f0-9]{24});", kwargs["prompt"])
+            tags = (
+                [
+                    dict(
+                        tag="scam_suspect",
+                        subject="self",
+                        confidence=0.95,
+                        reason="离线夹具",
+                        evidence_refs=refs[:1],
+                    )
+                ]
+                if refs
+                else []
+            )
+            return types.SimpleNamespace(
+                completion_text=json.dumps(
+                    dict(
+                        tags=tags,
+                        impression="离线画像",
+                        risk_events=[
+                            dict(
+                                dimension="fraud",
+                                subject="self",
+                                severity="severe",
+                                confidence=0.95,
+                                episode_id=ref,
+                                evidence_refs=[ref],
+                            )
+                            for ref in refs
+                        ],
+                    )
+                )
+            )
+
+        plugin.context.llm_generate = AsyncMock(side_effect=offline_model)
+        event = Event({}, group="" if private else "22222")
+        await plugin.get_profile_tags_with_score("11111", event)
+        original_scope = policy(plugin)
+        self.assertGreaterEqual(
+            len(
+                plugin._tags_cache["11111"]["risk_evidence"][
+                    "private" if private else "group"
+                ]["events"]
+            ),
+            2,
+        )
+        plugin.config["collect_groups"] = "33333，22222 22222"
+        self.assertEqual(policy(plugin), original_scope)
+        count_before = plugin.context.llm_generate.await_count
+        await plugin.get_profile_tags_with_score("11111", event)
+        self.assertEqual(plugin.context.llm_generate.await_count, count_before)
+        await plugin._maybe_auto_ban_yellow_badge("11111", event)
+        tools.set_temporary_safety_ban.assert_awaited_once()
+        tools.set_temporary_safety_ban.reset_mock()
+        if private:
+            plugin.config["collect_private"] = False
+        else:
+            plugin.config["collect_groups"] = "22222"
+        await plugin._maybe_auto_ban_yellow_badge("11111", event)
+        tools.set_temporary_safety_ban.assert_not_awaited()
+        plugin.context.llm_generate.reset_mock()
+        await plugin.get_profile_tags_with_score("11111", event)
+        self.assertTrue(plugin.context.llm_generate.await_count)
+        self.assertNotIn(
+            "将排除的材料", str(plugin.context.llm_generate.await_args_list)
+        )
+        await plugin._maybe_auto_ban_yellow_badge("11111", event)
+        tools.set_temporary_safety_ban.assert_not_awaited()
+        self.assertEqual(
+            len(plugin._tags_cache["11111"]["risk_evidence"]["group"]["events"]), 1
+        )
+
+    async def test_scope_unknown_legacy_ledger_cannot_enforce(self):
+        from yellow_badge import severe_violations
+
+        plugin = self.plugin()
+        now = int(time.time())
+        ref = "r_" + "0" * 24
+        ledger = {
+            "risk_evidence": {
+                "group": {
+                    "policy": list(policy(plugin))[:3],
+                    "events": [
+                        dict(
+                            dimension="fraud",
+                            subject="self",
+                            severity="severe",
+                            confidence=0.95,
+                            episode_id=ref,
+                            evidence_refs=[ref],
+                            observed_at=now - 90000,
+                        ),
+                    ],
+                }
+            }
+        }
+        view = {"scene": "group", "tags": [{"tag": "scam_suspect", "confidence": 0.9}]}
+        self.assertEqual(
+            severe_violations(
+                view, ledger, now, 0.6, 7 * 86400, expected_policy=list(policy(plugin))
+            ),
+            [],
+        )
+
+    def _offline_ban_tools(self, plugin):
+        entries = []
+        tools = types.SimpleNamespace(config={"ban_list": entries})
+        plugin.context.get_registered_star = lambda _: types.SimpleNamespace(
+            star_cls=tools
+        )
+        return entries
+
+    def _mark_long_banned(self, entries):
+        entries.append(
+            {
+                "user_id": "11111",
+                "ban_time": int(time.time()) - 31 * 86400,
+                "duration": -1,
+            }
+        )
+
+    async def _wait_for_model_flight(self, flights):
+        async def ready():
+            while not flights:
+                await asyncio.sleep(0)
+
+        await asyncio.wait_for(ready(), 2)
+
+    async def test_external_queue_rechecks_long_ban_after_model_semaphore(self):
+        plugin = self.plugin(
+            external_observation_enable=True,
+            llm_provider_id="offline",
+            llm_max_concurrency=1,
+        )
+        entries = self._offline_ban_tools(plugin)
+        plugin.context.llm_generate = AsyncMock(
+            return_value=types.SimpleNamespace(completion_text='{"impression":"离线"}')
+        )
+        async with plugin._llm_semaphore:
+            self.assertEqual(
+                (await plugin.request_external_observation(report()))["status"],
+                "queued",
+            )
+            await self._wait_for_model_flight(plugin._tag_flights)
+            self._mark_long_banned(entries)
+        await asyncio.wait_for(plugin._external_observation_queue.join(), 2)
+        plugin.context.llm_generate.assert_not_awaited()
+        self.assertFalse(plugin._tag_flights)
+        self.assertNotIn("up_tags", plugin._kv)
+
+    async def test_external_queue_discards_model_return_after_long_ban(self):
+        plugin = self.plugin(
+            external_observation_enable=True, llm_provider_id="offline"
+        )
+        entries = self._offline_ban_tools(plugin)
+
+        async def offline_model(**kwargs):
+            self._mark_long_banned(entries)
+            return types.SimpleNamespace(completion_text='{"impression":"离线"}')
+
+        plugin.context.llm_generate = AsyncMock(side_effect=offline_model)
+        self.assertEqual(
+            (await plugin.request_external_observation(report()))["status"], "queued"
+        )
+        await asyncio.wait_for(plugin._external_observation_queue.join(), 2)
+        plugin.context.llm_generate.assert_awaited_once()
+        self.assertFalse(plugin._tag_flights)
+        self.assertNotIn("up_tags", plugin._kv)
+        self.assertFalse((plugin._tags_cache.get("11111") or {}).get("slots"))
+
+    async def test_age_queue_rechecks_long_ban_after_model_semaphore(self):
+        plugin = self.plugin(
+            age_protection_provider_id="offline",
+            age_protection_use_qq_age=False,
+            history_scan_enabled=False,
+            llm_max_concurrency=1,
+        )
+        entries = self._offline_ban_tools(plugin)
+        plugin.context.llm_generate = AsyncMock(
+            return_value=types.SimpleNamespace(completion_text="{}")
+        )
+        async with plugin._age_semaphore:
+            task = asyncio.create_task(
+                plugin.assess_age_protection("11111", Event({}, text="离线评估"))
+            )
+            await self._wait_for_model_flight(plugin._age_flights)
+            self._mark_long_banned(entries)
+        outcome = await asyncio.wait_for(task, 2)
+        self.assertFalse(outcome["decision_eligible"])
+        plugin.context.llm_generate.assert_not_awaited()
+        self.assertFalse(plugin._age_flights)
+        self.assertNotIn("up_tags", plugin._kv)
+
+    async def test_age_queue_discards_model_return_after_long_ban(self):
+        plugin = self.plugin(
+            age_protection_provider_id="offline",
+            age_protection_use_qq_age=False,
+            history_scan_enabled=False,
+        )
+        entries = self._offline_ban_tools(plugin)
+
+        async def offline_model(**kwargs):
+            self._mark_long_banned(entries)
+            return types.SimpleNamespace(completion_text="{}")
+
+        plugin.context.llm_generate = AsyncMock(side_effect=offline_model)
+        outcome = await plugin.assess_age_protection(
+            "11111", Event({}, text="离线评估")
+        )
+        self.assertFalse(outcome["decision_eligible"])
+        plugin.context.llm_generate.assert_awaited_once()
+        self.assertFalse(plugin._age_flights)
+        self.assertNotIn("up_tags", plugin._kv)
+        self.assertNotIn("11111", plugin._tags_cache)
+
+    async def test_external_queue_rechecks_long_ban_after_waiting_for_store_lock(self):
+        plugin = self.plugin(
+            external_observation_enable=True, llm_provider_id="offline"
+        )
+        entries = self._offline_ban_tools(plugin)
+        plugin.context.llm_generate = AsyncMock(
+            return_value=types.SimpleNamespace(completion_text='{"impression":"离线"}')
+        )
+        self.assertEqual(
+            (await plugin.request_external_observation(report()))["status"], "queued"
+        )
+        async with plugin._store_lock:
+
+            async def waiting():
+                while not plugin._store_lock._waiters:
+                    await asyncio.sleep(0)
+
+            await asyncio.wait_for(waiting(), 2)
+            self._mark_long_banned(entries)
+        await asyncio.wait_for(plugin._external_observation_queue.join(), 2)
+        plugin.context.llm_generate.assert_not_awaited()
+        self.assertFalse(plugin._tag_flights)
+        self.assertNotIn("11111", plugin._tags_cache)
+
+    async def test_age_long_ban_does_not_return_or_replace_cached_result(self):
+        plugin = self.plugin(
+            age_protection_provider_id="offline",
+            age_protection_use_qq_age=False,
+            history_scan_enabled=False,
+        )
+        entries = self._offline_ban_tools(plugin)
+        response = '{"status":"unknown","suspected_minor":false,"minor_confidence":0,"decision_eligible":false,"identity_conflict":false,"evidence":[]}'
+        plugin.context.llm_generate = AsyncMock(
+            return_value=types.SimpleNamespace(completion_text=response)
+        )
+        event = Event({}, text="离线评估")
+        await plugin.assess_age_protection("11111", event)
+        cached = plugin._kv["up_tags"]
+        self.assertTrue(
+            (await plugin.assess_age_protection("11111", event))["cache_hit"]
+        )
+        self._mark_long_banned(entries)
+        outcome = await plugin.assess_age_protection("11111", event)
+        self.assertFalse(outcome["cache_hit"])
+        self.assertEqual(plugin._kv["up_tags"], cached)
+        self.assertFalse(plugin._age_flights)
+        entries.clear()
+        self.assertTrue(
+            (await plugin.assess_age_protection("11111", event))["cache_hit"]
+        )
+        plugin.context.llm_generate.assert_awaited_once()
