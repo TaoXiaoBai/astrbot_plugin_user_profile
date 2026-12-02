@@ -228,6 +228,7 @@ async def slot_analysis(plugin, qq, scene, material, st, tags, captured_policy, 
                             if text.startswith("```"):
                                 text = text.split("\n", 1)[1].rsplit("```", 1)[0]
                             raw = json.loads(text)
+                            raw.pop("risk_events", None)
                             memory_present = memory_enabled
                             extra = {k: str(raw.get(k) or "")[:240] for k in ("common_traits", "differences", "confidence")}
                         else:

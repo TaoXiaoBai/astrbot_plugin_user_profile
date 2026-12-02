@@ -69,12 +69,19 @@ class ExternalObservationMixin:
         await self._ensure_loaded()
         if self._is_long_banned(qq, int(time.time())):
             return {"status": "long_banned_deleted"}
+        if not await self._ensure_mute_delete_cutoffs_available():
+            return {"status": "failure"}
         if not hasattr(self, "_external_observation_queue"):
             self._external_observation_queue = asyncio.Queue(maxsize=32)
             self._external_observation_task = None
         async with self._store_lock:
-            if generation != self._user_generation(qq):
+            cutoff = self._profile_delete_cutoff(qq)
+            if generation != self._user_generation(qq) or any(
+                int(item["time"] * 1000) <= cutoff for item in report["evidence"]
+            ):
                 return {"status": "deleted"}
+            if self._is_long_banned(qq, int(time.time())):
+                return {"status": "long_banned_deleted"}
             if qq not in self._stats and len(self._stats) >= self._max_tracked():
                 return {"status": "capacity"}
             previous = self._stats.get(qq)
@@ -140,9 +147,12 @@ class ExternalObservationMixin:
                 async with self._store_lock:
                     stat = copy.deepcopy(self._stats.get(qq) or {})
                     quotes = copy.deepcopy(self._quotes.get(qq) or [])
-                retention = self.config.get("quote_retention_days", 30)
-                quotes = [item for item in quotes if quote_scene(item) == "group"
-                          and (not retention or time.time() - item.get("t", 0) <= retention * 86400)]
+                quotes = [
+                    item
+                    for item in quotes
+                    if quote_scene(item) == "group"
+                    and self._quote_available(item, int(time.time()))
+                ]
                 quotes = self._external_group_materials(stat, quotes)
                 if quotes and self.config.get("store_quotes", True):
                     stats = {"g_count": max(int(stat.get("g_count") or 0), int(stat.get("platform_history_count") or 0))}

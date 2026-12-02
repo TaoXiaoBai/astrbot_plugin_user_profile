@@ -450,9 +450,16 @@ def build_material_fingerprint(
         "provider": str(provider or ""),
         "schema": int(schema),
         "quotes": [
-            {"src": str(item.get("src") or ""), "text": str(item.get("text") or ""),
-             "scene": quote_scene(item), "group_id": str(item.get("group_id") or ""),
-             "t": str(item.get("t") or "0")}
+            {
+                "src": str(item.get("src") or ""),
+                "text": str(item.get("text") or ""),
+                "scene": quote_scene(item),
+                "group_id": str(item.get("group_id") or ""),
+                "t": str(item.get("t") or "0"),
+                "external_context": item.get("external_context", [])
+                if item.get("external_observation")
+                else [],
+            }
             for item in quotes
             if isinstance(item, dict)
         ],

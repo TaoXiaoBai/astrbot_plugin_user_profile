@@ -125,6 +125,13 @@ def candidates(text):
     return ["".join(sentences[a:b]) for a, b in spans]
 
 
+def event_platform_id(event):
+    try:
+        return str(event.get_platform_id() or "").strip()
+    except Exception:
+        return ""
+
+
 async def collect_materials(plugin, qq, event, diagnostics=None, *, admin_review=False):
     collection = diagnostics if diagnostics is not None else {}
     _, group, _ = plugin._event_identity(event)
@@ -138,11 +145,15 @@ async def collect_materials(plugin, qq, event, diagnostics=None, *, admin_review
     now = int(time.time())
     relevant, ordinary, seen = [], [], set()
     input_budget = 1024 * 1024
+    cutoff = plugin._profile_delete_cutoff(qq)
     max_chars = plugin.config["age_protection_max_chars"]
     segment_cap = min(8000, max_chars)
     def scan(text, stamp, scene, current=False):
         nonlocal input_budget
         if not isinstance(text, str) or not text:
+            return
+        stamp = plugin._history_record_timestamp(stamp)
+        if cutoff and stamp * 1000 <= cutoff:
             return
         size = len(text.encode("utf-8"))
         if size > input_budget:
@@ -150,7 +161,6 @@ async def collect_materials(plugin, qq, event, diagnostics=None, *, admin_review
             text = text.encode("utf-8")[:input_budget].decode("utf-8", errors="ignore")
             size = input_budget
         input_budget -= size
-        stamp = plugin._history_record_timestamp(stamp)
         if current and len(text) > segment_cap:
             collection["current_truncated"] = True
         segments = authored_segments(text)
@@ -196,34 +206,54 @@ async def collect_materials(plugin, qq, event, diagnostics=None, *, admin_review
         if scene == "unknown" or (scene == "private" and not private_allowed):
             continue
         stamp = plugin._history_record_timestamp(item.get("t"))
-        retention = plugin.config.get("quote_retention_days", 0)
-        if retention and stamp < now - retention * 86400:
+        if not plugin._quote_available(item, now):
             continue
         scan(item.get("text"), stamp, scene)
     h = diag["history"]
     cm = getattr(plugin.context, "conversation_manager", None)
     enabled = plugin.config.get("history_scan_enabled", True)
+    platform_id = event_platform_id(event)
     if not enabled or not private_allowed:
         h.update(status="disabled", coverage_complete=True)
-    elif cm is None:
+    elif cm is None or not platform_id:
         collection["history_failed"] = True
     else:
         page_size = min(10, plugin.config["history_scan_page_size"])
         max_pages = min(3, plugin.config["history_scan_pages"])
         parse_budget = 1024 * 1024
+        metadata_only = bool(str(plugin.config.get("collect_groups") or "").strip())
         try:
             for page in range(1, max_pages + 1):
-                convs, total = await cm.get_filtered_conversations(page=page, page_size=page_size, search_query=qq, include_history=True)
+                convs, total = await cm.get_filtered_conversations(
+                    page=page,
+                    page_size=page_size,
+                    platform_ids=[platform_id],
+                    search_query=qq,
+                    include_history=not metadata_only,
+                )
                 h["pages_scanned"] += 1
                 h["has_more"] = page * page_size < int(total or 0)
                 for conv in (convs or [])[:page_size]:
-                    origin = str(getattr(conv, "user_id", "") or "")
-                    exact = origin == "snowluma:FriendMessage:" + qq
-                    group_history = bool(re.fullmatch(r"snowluma:GroupMessage:\d+", origin))
-                    if not exact and not group_history:
+                    origin = str(
+                        getattr(conv, "user_id", "")
+                        or getattr(conv, "unified_msg_origin", "")
+                        or ""
+                    )
+                    exact = origin in (
+                        f"{platform_id}:FriendMessage:{qq}",
+                        f"{platform_id}:PrivateMessage:{qq}",
+                    )
+                    group_match = re.fullmatch(
+                        re.escape(platform_id) + r":GroupMessage:(\d+)", origin
+                    )
+                    if not exact and not (
+                        group_match and plugin._group_allowed(group_match[1])
+                    ):
                         continue
                     h["conversations"] += 1
-                    encoded = getattr(conv, "history", "")
+                    encoded = await plugin._scoped_conversation_history(
+                        cm, conv, origin, metadata_only
+                    )
                     if not isinstance(encoded, str):
                         collection["history_truncated"] = True
                         continue
@@ -261,13 +291,18 @@ async def collect_materials(plugin, qq, event, diagnostics=None, *, admin_review
                         if not texts:
                             h["excluded_messages"] += 1
                             continue
+                        stamp = plugin._history_record_timestamp(
+                            item.get("timestamp", item.get("created_at", 0))
+                        )
+                        if cutoff and stamp * 1000 <= cutoff:
+                            h["excluded_messages"] += 1
+                            continue
                         if h["messages_scanned"] >= 1000 or input_budget <= 0:
                             collection["history_truncated"] = True
                             h["has_more"] = True
                             break
                         h["messages_scanned"] += 1
                         h["owned_messages"] += 1
-                        stamp = plugin._history_record_timestamp(item.get("timestamp", item.get("created_at", 0)))
                         h["missing_timestamps"] += not bool(stamp)
                         for text in texts:
                             scan(text, stamp, "private" if exact else "group")
