@@ -347,13 +347,27 @@ class SceneTests(unittest.IsolatedAsyncioTestCase):
     async def test_confirmed_legacy_history_sources_and_timestamps_are_preserved(self):
         plugin = self.make_plugin({"history_scan_enabled": True, "history_scan_cooldown": 0})
         def conv(origin, text):
-            return types.SimpleNamespace(user_id=origin, created_at=100, updated_at=200,
-                history=json.dumps([{"role": "user", "content": "name(ID: 11111): " + text}]))
+            return types.SimpleNamespace(
+                user_id=origin,
+                created_at=100,
+                updated_at=200,
+                history=json.dumps(
+                    [
+                        {
+                            "role": "user",
+                            "sender_id": "11111",
+                            "timestamp": 150,
+                            "content": text,
+                        }
+                    ]
+                ),
+            )
+
         plugin.context.conversation_manager = types.SimpleNamespace(get_filtered_conversations=AsyncMock(return_value=(
             [conv("adapter:GroupMessage:22222", "GROUP_HISTORY"), conv("adapter:FriendMessage:11111", "PRIVATE_HISTORY"), conv("", "UNKNOWN_HISTORY")], 3)))
         await plugin._ensure_history_scanned("11111", force=True)
         quotes = plugin._quotes["11111"]
-        self.assertEqual({q["scene"] for q in quotes}, {"group", "private", "unknown"})
-        self.assertEqual({q["t"] for q in quotes}, {200})
+        self.assertEqual({q["scene"] for q in quotes}, {"group", "private"})
+        self.assertEqual({q["t"] for q in quotes}, {150})
         self.assertEqual(next(q for q in quotes if q["scene"] == "group")["group_id"], "22222")
         await plugin.terminate()

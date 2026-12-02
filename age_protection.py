@@ -10,13 +10,25 @@ try:
     from .age_review_core import (ALGORITHM_VERSION, REASON_CODES, diagnostics as new_diagnostics, finish_decision,
                                   hard_age, material_age_fact, material_ref, sanitize, summarize,
                                   unknown, valid_response)
-    from .age_review_materials import authored_segments, collect_materials, history_tail, profile_age_material
+    from .age_review_materials import (
+        authored_segments,
+        collect_materials,
+        event_platform_id,
+        history_tail,
+        profile_age_material,
+    )
     from .age_model_retry import ModelCallFailure, generate_with_retry
 except ImportError:
     from age_review_core import (ALGORITHM_VERSION, REASON_CODES, diagnostics as new_diagnostics, finish_decision,
                                  hard_age, material_age_fact, material_ref, sanitize, summarize,
                                  unknown, valid_response)
-    from age_review_materials import authored_segments, collect_materials, history_tail, profile_age_material
+    from age_review_materials import (
+        authored_segments,
+        collect_materials,
+        event_platform_id,
+        history_tail,
+        profile_age_material,
+    )
     from age_model_retry import ModelCallFailure, generate_with_retry
 
 
@@ -35,18 +47,28 @@ PROMPT = (
 )
 
 
-def review_policy(plugin, qq, group):
-    return (bool(plugin.config.get("llm_include_private_quotes", True)),
-            bool(plugin.config.get("collect_private", True)),
-            bool(plugin.config.get("history_scan_enabled", True)), group,
-            bool(plugin.config.get("age_protection_enabled", True)) and plugin._enabled(),
-            plugin.config.get("age_protection_provider_id", ""),
-            plugin.config.get("llm_provider_id", ""), plugin._user_generation(qq),
-            bool(plugin.config.get("age_protection_use_qq_age", True)),
-            plugin.config.get("age_protection_qq_age_weight", 85),
-            plugin.config.get("history_scan_pages"), plugin.config.get("history_scan_page_size"),
-            plugin.config.get("age_protection_max_chars"), plugin.config.get("quote_retention_days"),
-            plugin.config.get("age_protection_retry_count", 2), plugin.config.get("age_protection_retry_delay", 2))
+def review_policy(plugin, qq, group, event):
+    return (
+        bool(plugin.config.get("llm_include_private_quotes", True)),
+        bool(plugin.config.get("collect_private", True)),
+        bool(plugin.config.get("history_scan_enabled", True)),
+        group,
+        event_platform_id(event),
+        plugin.config.get("collect_groups", ""),
+        bool(plugin.config.get("age_protection_enabled", True)) and plugin._enabled(),
+        plugin.config.get("age_protection_provider_id", ""),
+        plugin.config.get("llm_provider_id", ""),
+        plugin._user_generation(qq),
+        plugin._profile_delete_cutoff(qq),
+        bool(plugin.config.get("age_protection_use_qq_age", True)),
+        plugin.config.get("age_protection_qq_age_weight", 85),
+        plugin.config.get("history_scan_pages"),
+        plugin.config.get("history_scan_page_size"),
+        plugin.config.get("age_protection_max_chars"),
+        plugin.config.get("quote_retention_days"),
+        plugin.config.get("age_protection_retry_count", 2),
+        plugin.config.get("age_protection_retry_delay", 2),
+    )
 
 
 def fingerprint_payload(payload):
@@ -88,12 +110,22 @@ async def assess(plugin, qq, event, force=False, *, admin_review=False):
         return early("年龄保护评估未启用", "assessment_disabled")
     started = time.monotonic()
     try:
-        await asyncio.wait_for(plugin._ensure_loaded(), plugin.config["age_protection_timeout_seconds"])
+
+        async def load():
+            await plugin._ensure_loaded()
+            return await plugin._ensure_mute_delete_cutoffs_available()
+
+        if not await asyncio.wait_for(
+            load(), plugin.config["age_protection_timeout_seconds"]
+        ):
+            return early("画像删除保护账本暂不可用", "load_error", "error")
+        if plugin._is_long_banned(qq, int(time.time())):
+            return early("年龄保护评估不可用", "assessment_disabled")
     except asyncio.TimeoutError:
         return early("画像加载超时", "load_timeout", "error")
     except Exception:
         return early("画像暂不可用", "load_error", "error")
-    policy = review_policy(plugin, qq, group)
+    policy = review_policy(plugin, qq, group, event)
     try:
         text = "" if admin_review else event.get_message_str()
     except Exception:
@@ -104,8 +136,10 @@ async def assess(plugin, qq, event, force=False, *, admin_review=False):
     if task is None:
         if len(plugin._age_flights) >= 64:
             return early("评估繁忙，请稍后重试", "assessment_busy", "error")
-        version = plugin._age_versions.get(qq, 0) + 1
-        plugin._age_versions[qq] = version
+        version_key = (qq, mode)
+        version = plugin._age_versions.get(version_key, 0) + 1
+        plugin._age_versions[version_key] = version
+
         async def run():
             collection = {}
             retry_progress = {}
@@ -113,10 +147,17 @@ async def assess(plugin, qq, event, force=False, *, admin_review=False):
             stage = "queue"
             fingerprint = ""
             def stale():
-                return review_policy(plugin, qq, group) != policy or plugin._age_versions.get(qq) != version
+                return (
+                    review_policy(plugin, qq, group, event) != policy
+                    or plugin._age_versions.get(version_key) != version
+                    or plugin._is_long_banned(qq, int(time.time()))
+                )
+
             async def bounded():
                 nonlocal diag, stage, fingerprint
                 async with plugin._age_semaphore:
+                    if stale():
+                        return early("当前材料或画像已变化", "assessment_superseded")
                     stage = "history"
                     materials = await collect_materials(plugin, qq, event, collection, admin_review=admin_review)
                     diag = collection["diagnostics"]

@@ -41,8 +41,10 @@ except ImportError:
     from yellow_badge import enforcement_event_key, severe_violations
 
 try:
+    from .age_review_materials import authored_segments
     from .behavior_tracking import memory_material as behavior_memory_material, record_message as record_behavior_message, summarize as summarize_behavior
 except ImportError:
+    from age_review_materials import authored_segments
     from behavior_tracking import memory_material as behavior_memory_material, record_message as record_behavior_message, summarize as summarize_behavior
 
 try:
@@ -67,7 +69,6 @@ try:
         safe_timestamp,
         sanitize_llm_analysis,
         sanitize_llm_tags,
-        speaker_lines,
     )
 except ImportError:
     from profile_core import (
@@ -79,7 +80,6 @@ except ImportError:
         safe_timestamp,
         sanitize_llm_analysis,
         sanitize_llm_tags,
-        speaker_lines,
     )
 
 try:
@@ -792,19 +792,37 @@ def _effective_group_count(st: dict | None) -> int:
 
 def _new_stat() -> dict:
     return {
-        "g_count": 0, "g_first": 0, "g_last": 0, "groups": {},
-        "p_count": 0, "p_first": 0, "p_last": 0,
-        "images": 0, "links": 0, "qrs": 0, "mentions": 0,
-        "total_chars": 0, "night_count": 0,
-        "history_version": 3, "history_first": 0, "history_last": 0,
-        "history_complete": False, "history_scanned_at": 0,
-        "history_next_page": 1, "history_scanned_count": 0,
-        "history_last_error": "", "history_quotes": [],
-        "platform_history_count": 0, "platform_history_scopes": [],
-        "friend_add_time": 0, "friend_request_comment": "",
-        "friend_request_time": 0, "friend_relation": "unknown",
-        "friend_last_confirmed": 0, "friend_last_missing": 0,
-        "friend_last_restored": 0, "join_sources": [],
+        "g_count": 0,
+        "g_first": 0,
+        "g_last": 0,
+        "groups": {},
+        "p_count": 0,
+        "p_first": 0,
+        "p_last": 0,
+        "images": 0,
+        "links": 0,
+        "qrs": 0,
+        "mentions": 0,
+        "total_chars": 0,
+        "night_count": 0,
+        "history_version": 3,
+        "history_first": 0,
+        "history_last": 0,
+        "history_complete": False,
+        "history_scanned_at": 0,
+        "history_next_page": 1,
+        "history_scanned_count": 0,
+        "history_last_error": "",
+        "platform_history_count": 0,
+        "platform_history_scopes": [],
+        "friend_add_time": 0,
+        "friend_request_comment": "",
+        "friend_request_time": 0,
+        "friend_relation": "unknown",
+        "friend_last_confirmed": 0,
+        "friend_last_missing": 0,
+        "friend_last_restored": 0,
+        "join_sources": [],
     }
 
 
@@ -828,7 +846,7 @@ class SocialEventFilter(filter.CustomFilter):
     "astrbot_plugin_user_profile",
     "Kimi",
     "LLM 用户画像：关联群聊与私聊，生成有证据的印象、标签和长期特点，辅助对话与邀请守卫",
-    "1.30.3",
+    "1.31.1",
 )
 class UserProfilePlugin(ExternalObservationMixin, GroupRelationProfileMixin, Star):
     def __init__(self, context: Context, config: dict):
@@ -1136,8 +1154,12 @@ class UserProfilePlugin(ExternalObservationMixin, GroupRelationProfileMixin, Sta
         )
         threshold = self.config["yellow_badge_min_confidence"]
         events = severe_violations(
-            analysis, (self._tags_cache or {}).get(qq) or {}, now, threshold,
+            analysis,
+            (self._tags_cache or {}).get(qq) or {},
+            now,
+            threshold,
             self.config["yellow_badge_auto_ban_window_days"] * 86400,
+            expected_policy=list(scene_policy(self)),
         )
         if len(events) < self.config["yellow_badge_auto_ban_min_events"]:
             return {"status": "insufficient_events"}
@@ -2143,32 +2165,37 @@ class UserProfilePlugin(ExternalObservationMixin, GroupRelationProfileMixin, Sta
         async def scan_one(target_qq: str):
             before = dict(self._stats.get(target_qq) or {})
             try:
-                await self._ensure_history_scanned(
+                if not await self._ensure_history_scanned(
                     target_qq, force=True, restart=single_mode, event=event
-                )
+                ):
+                    return "skipped", False, False
                 after = self._stats.get(target_qq) or {}
                 backfilled = bool(
                     int(after.get("history_first") or 0)
                     and not int(before.get("history_first") or 0)
                 )
-                return True, backfilled, bool(after.get("history_complete"))
+                state = "failed" if after.get("history_last_error") else "success"
+                return state, backfilled, bool(after.get("history_complete"))
             except Exception as exc:
-                logger.warning(f"user_profile: manual scan '{target_qq}' failed: {exc}")
-                return False, False, False
+                logger.warning(
+                    f"user_profile: manual scan failed: {type(exc).__name__}"
+                )
+                return "failed", False, False
 
         total_in_batch = len(targets)
         progress_every = (
             1 if total_in_batch == 2
             else max(2, min(25, math.ceil(total_in_batch / 10)))
         )
-        succeeded = failed = backfilled = page_complete = 0
+        succeeded = failed = skipped = backfilled = page_complete = 0
         tasks = [asyncio.create_task(scan_one(qq)) for qq in targets]
         for processed, future in enumerate(asyncio.as_completed(tasks), start=1):
-            ok, filled, complete = await future
-            succeeded += int(ok)
-            failed += int(not ok)
+            state, filled, complete = await future
+            succeeded += int(state == "success")
+            failed += int(state == "failed")
+            skipped += int(state == "skipped")
             backfilled += int(filled)
-            page_complete += int(ok and complete)
+            page_complete += int(state == "success" and complete)
             if (
                 not single_mode
                 and processed < total_in_batch
@@ -2176,11 +2203,17 @@ class UserProfilePlugin(ExternalObservationMixin, GroupRelationProfileMixin, Sta
             ):
                 batch_incomplete = succeeded - page_complete
                 try:
-                    await event.send(MessageChain(chain=[Plain(
-                        f"历史扫描进度：已处理 {processed}/{total_in_batch} 人"
-                        f"（调用成功 {succeeded}，失败 {failed}；"
-                        f"分页完成 {page_complete}，待续扫 {batch_incomplete}）。"
-                    )]))
+                    await event.send(
+                        MessageChain(
+                            chain=[
+                                Plain(
+                                    f"历史扫描进度：已处理 {processed}/{total_in_batch} 人"
+                                    f"（调用成功 {succeeded}，失败 {failed}，跳过 {skipped}；"
+                                    f"分页完成 {page_complete}，待续扫 {batch_incomplete}）。"
+                                )
+                            ]
+                        )
+                    )
                 except Exception as exc:
                     logger.warning(f"user_profile: progress notification failed: {exc}")
 
@@ -2196,11 +2229,17 @@ class UserProfilePlugin(ExternalObservationMixin, GroupRelationProfileMixin, Sta
             f"batch_incomplete={batch_incomplete} outside_remaining={remaining} "
             f"backfilled={backfilled}"
         )
-        await event.send(MessageChain(chain=[Plain(
-            f"历史扫描批次结束：本次调用成功 {succeeded} 人，失败 {failed} 人；"
-            f"本批分页完成 {page_complete} 人，仍未完成分页 {batch_incomplete} 人；"
-            f"批次外剩余 {remaining} 人；回填历史时间 {backfilled} 人。"
-        )]))
+        await event.send(
+            MessageChain(
+                chain=[
+                    Plain(
+                        f"历史扫描批次结束：本次调用成功 {succeeded} 人，失败 {failed} 人，跳过 {skipped} 人；"
+                        f"本批分页完成 {page_complete} 人，仍未完成分页 {batch_incomplete} 人；"
+                        f"批次外剩余 {remaining} 人；回填历史时间 {backfilled} 人。"
+                    )
+                ]
+            )
+        )
 
     @filter.command("画像排名", alias=["风险排名"])
     async def profile_ranking_command(self, event: AstrMessageEvent):
@@ -2786,9 +2825,16 @@ class UserProfilePlugin(ExternalObservationMixin, GroupRelationProfileMixin, Sta
             stored = self._quotes.get(qq, []) if isinstance(self._quotes, dict) else []
             stored = stored if isinstance(stored, list) else []
             private_visible = scene_for(self, qq, event) != "group"
-            stored = [item for item in stored if isinstance(item, dict) and (
-                quote_scene(item) == "group" or (private_visible and quote_scene(item) == "private")
-            )]
+            now = int(time.time())
+            stored = [
+                item
+                for item in stored
+                if self._quote_available(item, now)
+                and (
+                    quote_scene(item) == "group"
+                    or (private_visible and quote_scene(item) == "private")
+                )
+            ]
             for item in stored[-self._quote_show():]:
                 text = clean_text(item.get("text"), _QUOTE_MAX_LEN)
                 if text:
@@ -3986,11 +4032,20 @@ class UserProfilePlugin(ExternalObservationMixin, GroupRelationProfileMixin, Sta
         quotes = list(self._quotes.get(qq) or [])
         selected = scene_for(self, qq, event)
         quotes = quota_quotes(quotes, self._quote_keep())
-        cutoff = int(time.time()) - self.config["quote_retention_days"] * 86400
-        quotes = [q for q in quotes if not self.config["quote_retention_days"] or int(q.get("t") or 0) >= cutoff]
-        quotes = [q for q in quotes if isinstance(q, dict) and (
-            quote_scene(q) == "group" or (selected != "group" and quote_scene(q) == "private" and self.config.get("llm_include_private_quotes", True))
-        )]
+        now = int(time.time())
+        quotes = [
+            q
+            for q in quotes
+            if self._quote_available(q, now)
+            and (
+                quote_scene(q) == "group"
+                or (
+                    selected != "group"
+                    and quote_scene(q) == "private"
+                    and self.config.get("llm_include_private_quotes", True)
+                )
+            )
+        ]
 
         group_quotes = self._external_group_materials(st, [q for q in quotes if quote_scene(q) == "group"])
         quotes = group_quotes + [q for q in quotes if quote_scene(q) != "group"]
@@ -4178,13 +4233,17 @@ class UserProfilePlugin(ExternalObservationMixin, GroupRelationProfileMixin, Sta
             evidence = root.get("risk_evidence") if isinstance(root.get("risk_evidence"), dict) else {}
             slots = root.get("slots") if isinstance(root.get("slots"), dict) else {}
             expected = list(scene_policy(self))
-            names = ("group", "private") if selected == "fused" and expected[1:] == [True, True] else (selected,)
+            names = (
+                ("group", "private")
+                if selected == "fused" and expected[1:3] == [True, True]
+                else (selected,)
+            )
             events = []
             fallback_tags = []
             canonical_scenes = []
             fallback_scenes = []
             for name in names:
-                if name == "private" and not expected[1]:
+                if name == "private" and not (expected[1] and expected[4]):
                     continue
                 entry = evidence.get(name) or {}
                 if isinstance(entry, dict) and entry.get("policy") == expected:
@@ -4571,6 +4630,22 @@ class UserProfilePlugin(ExternalObservationMixin, GroupRelationProfileMixin, Sta
         except (TypeError, ValueError, OverflowError):
             return 0
 
+    def _profile_delete_cutoff(self, qq: str) -> int:
+        return int((self._mute_delete_cutoffs or {}).get(qq) or 0)
+
+    def _quote_available(self, item: dict, now: int) -> bool:
+        if not isinstance(item, dict):
+            return False
+        if quote_scene(item) == "group" and not self._group_allowed(
+            normalize_quote(item)["group_id"]
+        ):
+            return False
+        days = self.config["quote_retention_days"]
+        return (
+            not days
+            or self._history_record_timestamp(item.get("t")) >= now - days * 86400
+        )
+
     async def _get_platform_history_records(
         self, manager, platform_id: str, user_id: str, limit: int
     ) -> list:
@@ -4621,7 +4696,7 @@ class UserProfilePlugin(ExternalObservationMixin, GroupRelationProfileMixin, Sta
             platform_id = str(scope.get("platform_id") or "").strip()
             user_id = str(scope.get("user_id") or "").strip()
             group_id = str(scope.get("group_id") or "").strip()
-            if not group_id:
+            if not group_id or not self._group_allowed(group_id):
                 return
             key = (platform_id, user_id)
             if platform_id and user_id and key not in seen:
@@ -4661,6 +4736,7 @@ class UserProfilePlugin(ExternalObservationMixin, GroupRelationProfileMixin, Sta
         ), return_exceptions=True)
 
         matched = []
+        cutoff = self._profile_delete_cutoff(qq)
         for scope, records in zip(scopes, loaded):
             if isinstance(records, BaseException):
                 result["failed"] = True
@@ -4668,6 +4744,8 @@ class UserProfilePlugin(ExternalObservationMixin, GroupRelationProfileMixin, Sta
                     "user_profile: persisted group history scan "
                     f"{scope['platform_id']}/{scope['user_id']} failed: {records}"
                 )
+                continue
+            if not self._group_allowed(scope["group_id"]):
                 continue
             records = records if isinstance(records, list) else []
             result["scanned_count"] += len(records)
@@ -4678,6 +4756,8 @@ class UserProfilePlugin(ExternalObservationMixin, GroupRelationProfileMixin, Sta
                 if not isinstance(content, dict) or str(content.get("type") or "").lower() != "user":
                     continue
                 ts = self._history_record_timestamp(getattr(record, "created_at", 0))
+                if cutoff and ts * 1000 <= cutoff:
+                    continue
                 result["matched_count"] += 1
                 if ts and (not result["first"] or ts < result["first"]):
                     result["first"] = ts
@@ -4697,6 +4777,26 @@ class UserProfilePlugin(ExternalObservationMixin, GroupRelationProfileMixin, Sta
         result["quotes"] = result["quotes"][-self._quote_keep():]
         result["materials"] = result["materials"][-self._quote_keep():]
         return result
+
+    @staticmethod
+    async def _scoped_conversation_history(
+        manager, conv, origin: str, metadata_only: bool
+    ):
+        if not metadata_only:
+            return getattr(conv, "history", None)
+        get = getattr(manager, "get_conversation", None)
+        cid = getattr(conv, "cid", None)
+        if not callable(get) or not cid:
+            raise ValueError("scoped conversation history unavailable")
+        scoped = await get(unified_msg_origin=origin, conversation_id=cid)
+        actual_origin = str(
+            getattr(scoped, "user_id", "")
+            or getattr(scoped, "unified_msg_origin", "")
+            or ""
+        )
+        if actual_origin != origin:
+            raise ValueError("history scope changed")
+        return getattr(scoped, "history", None)
 
     async def _scan_history(self, qq: str, start_page: int = 1, event=None) -> dict:
         result = {
@@ -4720,11 +4820,15 @@ class UserProfilePlugin(ExternalObservationMixin, GroupRelationProfileMixin, Sta
             result["failed"] = not result["complete"]
             return result
         page_size = self._history_scan_page_size()
+        metadata_only = bool(str(self.config.get("collect_groups") or "").strip())
         total = 0
         for page in range(start_page, start_page + self._history_scan_pages()):
             try:
                 conversations, total = await cm.get_filtered_conversations(
-                    page=page, page_size=page_size, search_query=qq, include_history=True
+                    page=page,
+                    page_size=page_size,
+                    search_query=qq,
+                    include_history=not metadata_only,
                 )
             except Exception as exc:
                 logger.warning(f"user_profile: legacy history scan '{qq}' page {page} failed: {exc}")
@@ -4733,41 +4837,95 @@ class UserProfilePlugin(ExternalObservationMixin, GroupRelationProfileMixin, Sta
                 break
             convs = conversations or []
             result["scanned_count"] += len(convs)
-            result["next_page"] = page + 1
+            page_failed = False
             for conv in convs:
-                matched = []
+                origin = str(
+                    getattr(conv, "user_id", "")
+                    or getattr(conv, "unified_msg_origin", "")
+                    or ""
+                )
+                group_match = re.fullmatch(r".+:GroupMessage:(\d+)", origin)
+                private_match = re.fullmatch(
+                    r".+:(?:FriendMessage|PrivateMessage):(\d+)", origin
+                )
+                group_id = group_match[1] if group_match else ""
+                if group_id and self._group_allowed(group_id):
+                    scene, src = "group", f"群 {group_id}"
+                elif (
+                    private_match
+                    and private_match[1] == qq
+                    and self.config.get("collect_private", True)
+                ):
+                    scene, src = "private", "私聊"
+                else:
+                    continue
                 try:
-                    items = json.loads(getattr(conv, "history", None) or "[]")
+                    encoded = await self._scoped_conversation_history(
+                        cm, conv, origin, metadata_only
+                    )
+                    items = json.loads(encoded or "[]")
+                    if not isinstance(items, list):
+                        raise ValueError("invalid conversation history")
                 except Exception:
-                    items = []
-                for item in items if isinstance(items, list) else []:
-                    if isinstance(item, dict) and str(item.get("role") or "").lower() == "user":
-                        matched.extend(speaker_lines(self._content_to_text(item.get("content")), qq))
-                if not matched:
+                    page_failed = True
                     continue
-                origin = str(getattr(conv, "user_id", "") or getattr(conv, "unified_msg_origin", "") or "")
-                group_match = re.search(r"(?:^|:)GroupMessage:(\d+)$", origin)
-                private_match = re.search(r"(?:^|:)(?:FriendMessage|PrivateMessage):(\d+)$", origin)
-                group_id = str(getattr(conv, "group_id", "") or (group_match.group(1) if group_match else ""))
-                scene = "group" if group_id else ("private" if private_match else "unknown")
-                if scene != "group" and not self.config.get("collect_private", True):
-                    continue
-                first = self._history_record_timestamp(getattr(conv, "created_at", 0))
-                last = self._history_record_timestamp(getattr(conv, "updated_at", 0))
-                if first and (not result["first"] or first < result["first"]):
-                    result["first"] = first
-                result["last"] = max(result["last"], last)
-                private_allowed = self.config.get("collect_private", True) and self.config.get("store_private_quotes", True)
-                if self.config.get("store_quotes", True) and (scene == "group" or private_allowed):
-                    for text in matched:
-                        src = f"群 {group_id}" if scene == "group" else ("私聊" if scene == "private" else "来源未知")
-                        line = f"[{src}] {text}"
-                        if line not in result["quotes"]:
-                            result["quotes"].append(line)
-                            result.setdefault("materials", []).append(normalize_quote({"t": last or first, "src": src, "scene": scene, "group_id": group_id, "text": text}))
+                for item in items:
+                    if not isinstance(item, dict) or item.get("role") != "user":
+                        continue
+                    sender = str(item.get("sender_id") or "")
+                    if sender != qq and (scene == "group" or sender):
+                        continue
+                    if any(
+                        item.get(k)
+                        for k in (
+                            "summary",
+                            "is_summary",
+                            "is_system",
+                            "synthetic",
+                            "tool_calls",
+                            "autoSummary",
+                        )
+                    ):
+                        continue
+                    stamp = self._history_record_timestamp(
+                        item.get("timestamp", item.get("created_at"))
+                    )
+                    cutoff = self._profile_delete_cutoff(qq)
+                    if cutoff and stamp * 1000 <= cutoff:
+                        continue
+                    if stamp and (not result["first"] or stamp < result["first"]):
+                        result["first"] = stamp
+                    result["last"] = max(result["last"], stamp)
+                    if not self.config.get("store_quotes", True) or (
+                        scene == "private"
+                        and not self.config.get("store_private_quotes", True)
+                    ):
+                        continue
+                    for segment in authored_segments(
+                        self._content_to_text(item.get("content"))
+                    ):
+                        text = clean_text(segment, _QUOTE_MAX_LEN)
+                        if text and not text.startswith("/"):
+                            result["quotes"].append(f"[{src}] {text}")
+                            result.setdefault("materials", []).append(
+                                normalize_quote(
+                                    {
+                                        "t": stamp,
+                                        "src": src,
+                                        "scene": scene,
+                                        "group_id": group_id,
+                                        "text": text,
+                                    }
+                                )
+                            )
+            if page_failed:
+                result["failed"] = True
+                result["next_page"] = page
+                break
+            result["next_page"] = page + 1
             consumed = page * page_size
             if not convs or consumed >= int(total or 0):
-                result["complete"] = not bool(platform.get("failed"))
+                result["complete"] = not result["failed"]
                 result["next_page"] = 1
                 break
         result["quotes"] = result["quotes"][-_HISTORY_QUOTE_KEEP:]
@@ -4783,9 +4941,13 @@ class UserProfilePlugin(ExternalObservationMixin, GroupRelationProfileMixin, Sta
             return False
         generation = self._user_generation(qq)
         await self._ensure_loaded()
+        if not await self._ensure_mute_delete_cutoffs_available():
+            return False
         lock = self._history_locks.setdefault(qq, asyncio.Lock())
         async with lock:
             now = int(time.time())
+            if self._is_long_banned(qq, now) or generation != self._user_generation(qq):
+                return False
             st = self._stats.get(qq) or {}
             scanned_at = int(st.get("history_scanned_at") or 0)
             complete = bool(st.get("history_complete"))
@@ -4799,14 +4961,15 @@ class UserProfilePlugin(ExternalObservationMixin, GroupRelationProfileMixin, Sta
             async with self._scan_semaphore:
                 scanned = await self._scan_history(qq, start_page=start_page, event=event)
             async with self._store_lock:
-                if generation != self._user_generation(qq):
+                if generation != self._user_generation(qq) or self._is_long_banned(
+                    qq, int(time.time())
+                ):
                     return False
                 st = self._stats.setdefault(qq, _new_stat())
                 previous_material = (
                     int(st.get("history_first") or 0),
                     int(st.get("history_last") or 0),
                     int(st.get("platform_history_count") or 0),
-                    tuple(st.get("history_quotes") or []),
                 )
                 if should_restart:
                     st["history_complete"] = False
@@ -4830,23 +4993,23 @@ class UserProfilePlugin(ExternalObservationMixin, GroupRelationProfileMixin, Sta
                     int(st.get("platform_history_count") or 0),
                     int(scanned.get("platform_count") or 0),
                 )
-                merged = list(st.get("history_quotes") or [])
-                for line in scanned.get("quotes") or []:
-                    if line not in merged:
-                        merged.append(line)
-                st["history_quotes"] = merged[-_HISTORY_QUOTE_KEEP:]
                 st["history_version"] = 3
                 st["history_scanned_at"] = now
                 current_material = (
                     int(st.get("history_first") or 0),
                     int(st.get("history_last") or 0),
                     int(st.get("platform_history_count") or 0),
-                    tuple(st.get("history_quotes") or []),
                 )
                 if self.config.get("store_quotes", True):
-                    existing = list(self._quotes.get(qq) or [])
+                    before_quotes = list(self._quotes.get(qq) or [])
+                    existing = list(before_quotes)
+                    cutoff = self._profile_delete_cutoff(qq)
                     for item in scanned.get("materials") or []:
                         item = normalize_quote(item)
+                        if (
+                            cutoff and item["t"] * 1000 <= cutoff
+                        ) or not self._quote_available(item, now):
+                            continue
                         if quote_scene(item) == "private" and not (self.config.get("collect_private", True) and self.config.get("store_private_quotes", True)):
                             continue
                         if item not in existing:
@@ -4854,7 +5017,10 @@ class UserProfilePlugin(ExternalObservationMixin, GroupRelationProfileMixin, Sta
                     existing.sort(key=lambda item: int(item.get("t") or 0))
                     self._quotes[qq] = quota_quotes(existing, self._quote_keep())
                     self._apply_quote_retention_locked(now, qq)
-                if current_material != previous_material:
+                    quotes_changed = before_quotes != (self._quotes.get(qq) or [])
+                else:
+                    quotes_changed = False
+                if current_material != previous_material or quotes_changed:
                     for scene in ("group", "private", "fused"):
                         key = qq + ":" + scene
                         self._tag_request_versions[key] = self._tag_request_versions.get(key, 0) + 1
@@ -4890,12 +5056,10 @@ class UserProfilePlugin(ExternalObservationMixin, GroupRelationProfileMixin, Sta
                 return
 
             async def load(key):
-                try:
-                    value = await self.get_kv_data(key, {})
-                    return value if isinstance(value, dict) else {}
-                except Exception as exc:
-                    logger.warning(f"user_profile: load {key} failed: {exc}")
-                    return {}
+                value = await self.get_kv_data(key, {})
+                if not isinstance(value, dict):
+                    raise ValueError(f"invalid persisted {key}")
+                return value
 
             async def load_mute_events():
                 value = await self.get_kv_data(_MUTE_EVENTS_KEY, {})
@@ -4960,8 +5124,9 @@ class UserProfilePlugin(ExternalObservationMixin, GroupRelationProfileMixin, Sta
                 st["platform_history_scopes"] = [
                     item for item in scopes if isinstance(item, dict)
                 ] if isinstance(scopes, list) else []
-                history_quotes = st.get("history_quotes")
-                st["history_quotes"] = [clean_text(item, _QUOTE_MAX_LEN) for item in history_quotes if item] if isinstance(history_quotes, list) else []
+                if "history_quotes" in st:
+                    st.pop("history_quotes")
+                    self._dirty = True
             quotes = {
                 str(qq): [normalize_quote(item) for item in items if isinstance(item, dict)]
                 for qq, items in quotes.items()
@@ -5225,13 +5390,19 @@ class UserProfilePlugin(ExternalObservationMixin, GroupRelationProfileMixin, Sta
 
     def _apply_quote_retention_locked(self, now: int, qq: str | None = None) -> int:
         days = self.config["quote_retention_days"]
-        if not days or self._quotes is None:
+        if self._quotes is None:
             return 0
         cutoff = now - days * 86400
         removed = 0
         targets = [qq] if qq is not None else list(set(self._quotes) | set(self._stats or {}))
         for target in targets:
             stat = (self._stats or {}).get(target) or {}
+            if "history_quotes" in stat:
+                old = stat.pop("history_quotes")
+                self._dirty = True
+                removed += len(old) if isinstance(old, list) else 0
+            if not days:
+                continue
             observations = stat.get("external_observations", [])
             kept_observations = [item for item in observations if item.get("received_at", 0) >= cutoff]
             if len(kept_observations) != len(observations):

@@ -131,7 +131,7 @@ class YellowAutoBanTests(unittest.IsolatedAsyncioTestCase):
         new_event = self.events(1, start=self.now - 100)[0]
         new_event["episode_id"] = new_event["evidence_refs"][0] = "r_999999999999999999999999"
         root = self.plugin._tags_cache["11111"]
-        root["slots"]["group"]["risk_events"].append(new_event)
+        root["risk_evidence"]["group"]["events"].append(new_event)
         result = await self.plugin._maybe_auto_ban_yellow_badge("11111", self.event)
         self.assertEqual(result["status"], "success")
         self.tools.set_temporary_safety_ban.assert_awaited_once()

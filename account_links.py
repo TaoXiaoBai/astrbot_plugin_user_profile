@@ -52,6 +52,11 @@ def _ratio_similarity(new: dict, old: dict) -> float | None:
     return sum(values) / len(values) if values else None
 
 
+def _ban_id(item: dict) -> str:
+    value = item.get("ban_id")
+    return str(value).strip() if type(value) in (str, int) else ""
+
+
 def detect(
     text: str,
     qq: str,
@@ -99,14 +104,23 @@ def detect(
         if similarity is not None:
             score += 0.1 * similarity
         score = round(min(0.95, score), 2)
-        candidates.append({
-            "target_qq": target, "time": int(now), "ban_time": int(ban_time),
-            "group_id": str(group_id or ""), "signals": signals,
-            "shared_group": shared_group,
-            "behavior_similarity": round(similarity, 2) if similarity is not None else None,
-            "score": score,
-            "strength": "强" if score >= 0.75 else ("中" if score >= 0.6 else "弱"),
-        })
+        ban_id = _ban_id(item)
+        candidates.append(
+            {
+                "target_qq": target,
+                "time": int(now),
+                "ban_time": int(ban_time),
+                **({"ban_id": ban_id} if ban_id else {}),
+                "group_id": str(group_id or ""),
+                "signals": signals,
+                "shared_group": shared_group,
+                "behavior_similarity": round(similarity, 2)
+                if similarity is not None
+                else None,
+                "score": score,
+                "strength": "强" if score >= 0.75 else ("中" if score >= 0.6 else "弱"),
+            }
+        )
     candidates.sort(key=lambda item: (item["score"], item["ban_time"]), reverse=True)
     return candidates[:5]
 
@@ -130,6 +144,9 @@ def merge_records(existing, incoming: list[dict]) -> list[dict]:
             "score": max(0.0, min(0.95, float(item.get("score", 0) or 0))),
             "strength": item.get("strength") if item.get("strength") in ("弱", "中", "强") else "弱",
         }
+        ban_id = _ban_id(item)
+        if ban_id:
+            record["ban_id"] = ban_id
         if target not in records or record["time"] >= records[target]["time"]:
             records[target] = record
     return sorted(records.values(), key=lambda item: item["time"], reverse=True)[:10]
@@ -143,7 +160,7 @@ def active_records(
     active_ban,
 ) -> list[dict]:
     """旧关联目标已解封或超出窗口时，不再显示为当前黑名单关联。"""
-    active_targets = set()
+    active_bans = set()
     for item in ban_entries:
         if not isinstance(item, dict) or item.get("temporary_safety_ban") is True:
             continue
@@ -153,8 +170,14 @@ def active_records(
         except (TypeError, ValueError, OverflowError):
             continue
         if math.isfinite(ban_time) and 0 <= now - ban_time <= window_days * 86400 and active_ban(item, now):
-            active_targets.add(target)
-    return [dict(item) for item in merge_records(records, []) if item["target_qq"] in active_targets]
+            active_bans.add((target, _ban_id(item) or int(ban_time)))
+    return [
+        {key: value for key, value in item.items() if key != "ban_id"}
+        for item in merge_records(records, [])
+        if (item["target_qq"], _ban_id(item) or item["ban_time"]) in active_bans
+        and item["ban_time"] <= item["time"] <= now
+        and now - item["time"] <= window_days * 86400
+    ]
 
 
 def display_line(item: dict) -> str:
