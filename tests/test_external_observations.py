@@ -111,6 +111,8 @@ class ExternalObservationTests(unittest.IsolatedAsyncioTestCase):
             module = importlib.import_module(package.__name__ + ".external_detection")
             runtime = importlib.import_module(package.__name__ + ".runtime")
             guard = module.ExternalDetectionMixin()
+            guard._env_closed = False
+            guard._profile_feedback_tasks = set()
             guard.config = {"profile_feedback_enable": True}
             guard.context = types.SimpleNamespace(get_registered_star=lambda _: types.SimpleNamespace(star_cls=plugin))
             guard.diagnostic = lambda _: None

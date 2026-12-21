@@ -475,7 +475,11 @@
         "description": "画像分析模型",
         "type": "string",
         "default": "",
-        "hint": "执行用户画像语义分析的 AstrBot provider ID；留空读取默认聊天模型（兼容4.28的agent_runner.config.model.provider_id）。模型不可用时不自动切换其它提供方：已有成功画像继续保留并标记待复核，首次分析失败则主要依靠规则画像；按失败短缓存控制重试。"
+        "hint": "优先使用指定画像模型。留空按当前会话、全局模型和旧配置解析。多群共用画像时建议明确指定可信模型。"
+      },
+      "refresh_fallback_ids": {
+        "description": "授权备用画像模型（可选）", "type": "string", "default": "",
+        "hint": "按顺序填写 provider ID，逗号分隔。超时、限流或服务不可用时允许这些模型处理相同的画像材料，可能包含私聊。留空不跨提供方重试。"
       },
       "llm_tag_cache_ttl": {
         "description": "LLM 分析缓存时间",
@@ -489,6 +493,9 @@
         "default": 300,
         "hint": "模型返回空结果、超时或失败后的短缓存秒数，避免故障期间反复请求；0 表示不缓存。"
       },
+      "active_refresh_enabled": {"type":"bool","description":"主动更新活跃用户画像","default":true,"hint":"按群聊、私聊分别累计可采集文本，达到数量后后台分析；不需要先查询画像。"},
+      "active_refresh_messages": {"type":"int","description":"后台刷新所需有效分","default":6,"hint":"每人每场景 2–100 分。一般文本 1 分，明确的近期计划等匹配时 2 分，命令、短附和与近期重复不计。"},
+      "active_refresh_interval": {"type":"int","description":"同场景后台分析最小间隔（秒）","default":900,"hint":"60–86400 秒；达到消息数但尚在冷却时，后续后台轮次再处理。"},
       "llm_refresh_interval": {
         "description": "LLM 画像最短刷新间隔",
         "type": "int",

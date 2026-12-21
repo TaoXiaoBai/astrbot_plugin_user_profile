@@ -36,6 +36,8 @@ def severe_violations(
     now: int,
     min_confidence: float,
     window_seconds: int,
+    *,
+    expected_policy: list,
 ) -> list[dict]:
     """只接受与当前大黄标同维度、不同 episode 的严重本人事件。"""
     tags = matched_major_tags(analysis, min_confidence)
@@ -47,7 +49,7 @@ def severe_violations(
     if not dimensions:
         return []
 
-    raw_events = list((analysis or {}).get("risk_events", []))
+    events = []
     root = cache_root if isinstance(cache_root, dict) else {}
     ledger = root.get("risk_evidence") if isinstance(root.get("risk_evidence"), dict) else {}
     scenes = (analysis or {}).get("sources") or [(analysis or {}).get("scene") or "group"]
@@ -55,10 +57,11 @@ def severe_violations(
         if scene not in ("group", "private"):
             continue
         entry = ledger.get(scene) if isinstance(ledger.get(scene), dict) else {}
-        raw_events.extend(entry.get("events") or [])
+        if entry.get("policy") == expected_policy:
+            events.extend(sanitize_events(entry.get("events")))
 
-    episodes = {}
-    for item in sanitize_events(raw_events):
+    episodes = []
+    for item in events:
         if (
             item["dimension"] not in dimensions
             or item["severity"] not in _ENFORCEABLE_SEVERITIES
@@ -67,13 +70,26 @@ def severe_violations(
             or not 0 <= now - item["observed_at"] <= window_seconds
         ):
             continue
-        episode = item["episode_id"]
-        before = episodes.get(episode)
-        if before is None or (item["severity"], item["confidence"], item["observed_at"]) > (
-            before["severity"], before["confidence"], before["observed_at"]
-        ):
-            episodes[episode] = item
-    return sorted(episodes.values(), key=lambda item: (item["observed_at"], item["id"]))
+        if item["connectivity_limited"]:
+            return []
+        refs = set(item["evidence_refs"])
+        connected = [
+            (previous, prior_refs)
+            for previous, prior_refs in episodes
+            if prior_refs & refs
+        ]
+        representative = min(
+            [item, *(previous for previous, _ in connected)],
+            key=lambda event: (event["observed_at"], event["episode_id"], event["id"]),
+        )
+        for previous, prior_refs in connected:
+            episodes.remove((previous, prior_refs))
+            refs.update(prior_refs)
+        episodes.append((representative, refs))
+    return sorted(
+        (item for item, _ in episodes),
+        key=lambda item: (item["observed_at"], item["id"]),
+    )
 
 
 def enforcement_event_key(events: list[dict]) -> str:

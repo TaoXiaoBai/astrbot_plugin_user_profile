@@ -28,10 +28,15 @@ def record_message(
         days = stats["behavior_days"] = {}
     entry = days.setdefault(str(day), {})
     values = {
-        "m": 1, "g": int(bool(group)), "p": int(not group),
-        "images": max(0, int(images)), "links": max(0, int(links)),
-        "mentions": max(0, int(mentions)), "chars": max(0, int(chars)),
+        "m": 1,
+        "g": int(bool(group)),
+        "p": int(not group),
+        "images": max(0, int(images)),
+        "links": max(0, int(links)),
+        "mentions": max(0, int(mentions)),
+        "chars": max(0, int(chars)),
         "night": int(bool(night)),
+        "g_night" if group else "p_night": int(bool(night)),
     }
     for key, value in values.items():
         entry[key] = max(0, int(entry.get(key, 0) or 0)) + value
@@ -98,11 +103,14 @@ def summarize(stats: dict, now: int, scene: str = "all", window_days: int = 30) 
         parts.append(f"较前{window_days}天{trend:+.0%}")
     elif recent:
         parts.append(f"前{window_days}天无对照发言")
+    night_field = {"group": "g_night", "private": "p_night"}.get(scene, "night")
     night = sum(
-        max(0, int(entry.get("night", 0) or 0))
+        max(0, int(entry.get(night_field, 0) or 0))
         for key, entry in days.items()
-        if str(key).lstrip("-").isdigit() and first <= int(key) <= today
-        and isinstance(entry, dict) and int(entry.get(field, 0) or 0) > 0
+        if str(key).lstrip("-").isdigit()
+        and first <= int(key) <= today
+        and isinstance(entry, dict)
+        and int(entry.get(field, 0) or 0) > 0
     )
     if night:
         parts.append(f"夜间{night}条")

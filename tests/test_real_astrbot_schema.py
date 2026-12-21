@@ -80,7 +80,7 @@ class RealAstrBotSchemaTests(unittest.TestCase):
             script = "import sys; sys.path[:0]=%r\n" % paths + '''
 import asyncio, json, types
 from unittest.mock import AsyncMock
-from astrbot.core.agent.message import TextPart, Message, dump_messages_with_checkpoints
+from astrbot.core.agent.message import TextPart, Message, dump_messages
 from astrbot.core.provider.entities import ProviderRequest
 from astrbot_plugin_user_profile.main import UserProfilePlugin
 
@@ -107,7 +107,7 @@ async def run():
     assembled = await req.assemble_context()
     assert any(item.get("_no_save") for item in assembled["content"])
     runtime = Message(role="user", content=[TextPart(text="hello"), other, part])
-    saved = dump_messages_with_checkpoints([runtime])
+    saved = dump_messages([runtime])
     assert [item["text"] for item in saved[0]["content"]] == ["hello", "other context"]
     print(json.dumps({"temporary_profile_ok": True}))
 

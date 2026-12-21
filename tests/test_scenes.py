@@ -50,6 +50,72 @@ class SceneTests(unittest.IsolatedAsyncioTestCase):
         self.assertLessEqual(len(quota_quotes(quotes * 10, 2)), 4)
         await plugin.terminate()
 
+    async def test_active_refresh_coalesces_and_runs_after_cooldown_without_query(self):
+        p = self.make_plugin({'active_refresh_messages': 2})
+        self.addAsyncCleanup(p.terminate)
+        engine = p._tag_engine.generate_llm_tags = AsyncMock(return_value={'impression': '新印象'})
+        async def send(text, private=False):
+            await p.on_message(Event({'post_type':'message','message_type':'private' if private else 'group','user_id':11111}, group='' if private else '22222', text=text))
+        await send('第一条')
+        await send('/我')
+        await send('私聊内容', True)
+        await p._refresh_active_users()
+        engine.assert_not_awaited()
+        await send('第二条')
+        await p._refresh_active_users()
+        self.assertEqual(engine.await_count, 1)
+        self.assertEqual({q['scene'] for q in engine.await_args.args[2]}, {'group'})
+        await send('第三条')
+        await send('第四条')
+        await p._refresh_active_users()
+        self.assertEqual(engine.await_count, 1)
+        p._tags_cache['11111']['slots']['group']['time'] -= 1000
+        await p._refresh_active_users()
+        self.assertEqual(engine.await_count, 2)
+        await send('另一条私聊', True)
+        p.config['llm_include_private_quotes'] = False
+        await p._refresh_active_users()
+        self.assertEqual(engine.await_count, 2)
+
+    async def test_active_group_refresh_keeps_enabled_external_material(self):
+        from test_external_observations import report
+
+        p = self.make_plugin(
+            {'active_refresh_messages': 2, 'external_observation_enable': True}
+        )
+        self.addAsyncCleanup(p.terminate)
+        engine = p._tag_engine.generate_llm_tags = AsyncMock(
+            return_value={'impression': '新印象'}
+        )
+        for text in ('第一条新消息', '第二条新消息'):
+            await p.on_message(
+                Event(
+                    {'post_type': 'message', 'message_type': 'group', 'user_id': 11111},
+                    group='22222',
+                    text=text,
+                )
+            )
+        p._stats['11111']['external_observations'] = [
+            {'received_at': time.time(), 'report': report()}
+        ]
+        await p._refresh_active_users()
+        quotes = engine.await_args.args[2]
+        self.assertTrue(any(q.get('external_context') for q in quotes))
+        self.assertTrue(all(quote_scene(q) == 'group' for q in quotes))
+
+    async def test_recent_topics_follow_scene_and_evidence_expiry(self):
+        p = await self.prepared()
+        self.addAsyncCleanup(p.terminate)
+        now = int(time.time())
+        slots = {s: {'policy': list(policy(p)), 'status': 'success', 'recent_time': now,
+                     'recent_topic': s + '_TOPIC'} for s in ('group','private')}
+        p._tags_cache['11111'] = {'slots': slots}
+        public = cached_view(p, '11111', scene='group')['sections']
+        self.assertIn('group_TOPIC', public.values())
+        self.assertNotIn('private_TOPIC', public.values())
+        slots['group']['recent_time'] -= 7 * 86400
+        self.assertFalse(cached_view(p, '11111', scene='group')['sections'])
+
     async def test_branches_fusion_and_dedup(self):
         plugin = await self.prepared()
         result = await plugin.get_profile_tags_with_score("11111", Event({}, group=""))
@@ -347,13 +413,27 @@ class SceneTests(unittest.IsolatedAsyncioTestCase):
     async def test_confirmed_legacy_history_sources_and_timestamps_are_preserved(self):
         plugin = self.make_plugin({"history_scan_enabled": True, "history_scan_cooldown": 0})
         def conv(origin, text):
-            return types.SimpleNamespace(user_id=origin, created_at=100, updated_at=200,
-                history=json.dumps([{"role": "user", "content": "name(ID: 11111): " + text}]))
+            return types.SimpleNamespace(
+                user_id=origin,
+                created_at=100,
+                updated_at=200,
+                history=json.dumps(
+                    [
+                        {
+                            "role": "user",
+                            "sender_id": "11111",
+                            "timestamp": 150,
+                            "content": text,
+                        }
+                    ]
+                ),
+            )
+
         plugin.context.conversation_manager = types.SimpleNamespace(get_filtered_conversations=AsyncMock(return_value=(
             [conv("adapter:GroupMessage:22222", "GROUP_HISTORY"), conv("adapter:FriendMessage:11111", "PRIVATE_HISTORY"), conv("", "UNKNOWN_HISTORY")], 3)))
         await plugin._ensure_history_scanned("11111", force=True)
         quotes = plugin._quotes["11111"]
-        self.assertEqual({q["scene"] for q in quotes}, {"group", "private", "unknown"})
-        self.assertEqual({q["t"] for q in quotes}, {200})
+        self.assertEqual({q["scene"] for q in quotes}, {"group", "private"})
+        self.assertEqual({q["t"] for q in quotes}, {150})
         self.assertEqual(next(q for q in quotes if q["scene"] == "group")["group_id"], "22222")
         await plugin.terminate()

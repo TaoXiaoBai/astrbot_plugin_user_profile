@@ -113,6 +113,9 @@ _DEFAULTS = {
     "llm_tag_cache_ttl": 86400,
     "llm_failure_cache_ttl": 300,
     "llm_refresh_interval": 3600,
+    "active_refresh_enabled": True,
+    "active_refresh_messages": 6,
+    "active_refresh_interval": 900,
     "llm_timeout_seconds": 45,
     "llm_max_concurrency": 3,
     "llm_material_max_chars": 6000,
@@ -175,6 +178,8 @@ _INT_RULES = {
     "llm_tag_cache_ttl": (0, 2592000),
     "llm_failure_cache_ttl": (0, 86400),
     "llm_refresh_interval": (0, 2592000),
+    "active_refresh_messages": (2, 100),
+    "active_refresh_interval": (60, 86400),
     "llm_timeout_seconds": (1, 300),
     "llm_max_concurrency": (1, 20),
     "llm_material_max_chars": (500, 20000),
@@ -450,9 +455,16 @@ def build_material_fingerprint(
         "provider": str(provider or ""),
         "schema": int(schema),
         "quotes": [
-            {"src": str(item.get("src") or ""), "text": str(item.get("text") or ""),
-             "scene": quote_scene(item), "group_id": str(item.get("group_id") or ""),
-             "t": str(item.get("t") or "0")}
+            {
+                "src": str(item.get("src") or ""),
+                "text": str(item.get("text") or ""),
+                "scene": quote_scene(item),
+                "group_id": str(item.get("group_id") or ""),
+                "t": str(item.get("t") or "0"),
+                "external_context": item.get("external_context", [])
+                if item.get("external_observation")
+                else [],
+            }
             for item in quotes
             if isinstance(item, dict)
         ],

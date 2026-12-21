@@ -44,8 +44,11 @@ def sanitize_events(raw, materials=None):
         if isinstance(requested, str) and materials is not None and requested in materials:
             refs = sorted(set(refs + [requested]))
         episode = requested if requested in refs else refs[0]
-        connectivity_limited = materials is None and (len(refs) > 64 or item.get("connectivity_limited") is True)
-        refs = [episode] + [ref for ref in refs if ref != episode][:(7 if materials is not None else 63)]
+        ref_limit = 8 if materials is not None else 64
+        connectivity_limited = len(refs) > ref_limit or (
+            materials is None and item.get("connectivity_limited") is True
+        )
+        refs = [episode] + [ref for ref in refs if ref != episode][: ref_limit - 1]
         stamp = min(materials[r]["observed_at"] for r in refs) if materials is not None else item.get("observed_at")
         if isinstance(stamp, bool) or not isinstance(stamp, (int, float)) or not math.isfinite(stamp) or stamp <= 0:
             continue
